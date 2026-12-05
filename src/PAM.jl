@@ -29,7 +29,7 @@ function AllocationPool(::Type{T}, surfaces::Vector{IMAS.FluxSurface}) where {T<
     return AllocationPool{T}(Vector{T}(undef, max_len), max_len)
 end
 
-mutable struct Pellet{A,T,N,S,B,X,P}
+mutable struct Pellet{A,T,N,S,B,X,P,I}
     properties::IMAS.pellets__time_slice___pellet
     Btdep::B
     update_plasma::B
@@ -45,6 +45,7 @@ mutable struct Pellet{A,T,N,S,B,X,P}
     x::A
     y::A
     ρ::A
+    ρ_interpolant::I
     Te::A
     ne::A
     radius::A
@@ -136,6 +137,7 @@ function Pellet(
         x,
         y,
         ρ,
+        RHO_interpolant,
         Te,
         ne,
         radius,
@@ -237,14 +239,13 @@ function drift!(::Val{:HPI2}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, c
     
     dr_drift = c1 * (vp / 100)^c2 * rp^c3  * ne0^c4 * te0^c5 * (abs(abs(alpha) - c6) + c8)^c7  * (1 - lam)^c9 * a0^c10 * R0^c11 * abs(B0)^c12 * kappa^c13
     # HPI2 is a minor-radius shift: displace the cloud along the flux-surface normal
-    pelt.R_drift[k], pelt.Z_drift[k] = flux_normal_shift(eqt, pelt.r[k], pelt.z[k], dr_drift)
+    pelt.R_drift[k], pelt.Z_drift[k] = flux_normal_shift(eqt, pelt.ρ_interpolant, pelt.r[k], pelt.z[k], dr_drift)
 
     return
 end
 
 # displacement along the flux-surface normal over which the minor radius changes by shift (as OMFIT get_flux_shift)
-function flux_normal_shift(eqt::IMAS.equilibrium__time_slice, R, Z, shift)
-    _, _, rho = IMAS.ρ_interpolant(eqt)
+function flux_normal_shift(eqt::IMAS.equilibrium__time_slice, rho, R, Z, shift)
     p1 = eqt.profiles_1d
     r_of_rho = IMAS.interp1d(p1.rho_tor_norm, (p1.r_outboard .- p1.r_inboard) ./ 2)
 
@@ -272,7 +273,7 @@ end
 function drift!(::Val{:Parks}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__profiles_1d, k::Int)
     Raxis = eqt.global_quantities.magnetic_axis.r
     Zaxis = eqt.global_quantities.magnetic_axis.z
-    _, _, RHO_interpolant = IMAS.ρ_interpolant(eqt)
+    RHO_interpolant = pelt.ρ_interpolant
 
     # ---- constants ----------------
     m_p = 1.67262192369e-27
@@ -313,7 +314,7 @@ function drift!(::Val{:Parks}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, 
     Sigma0 = n0 * Lc0 / tau_inf
     pe = pelt.Te[k] * pelt.ne[k] * e
 
-    pe_rho = e .* cp1d.electrons.density .* cp1d.electrons.temperature
+    pe_rho = IMAS.interp1d(cp1d.grid.rho_tor_norm, e .* cp1d.electrons.density .* cp1d.electrons.temperature)
 
     function vRdot!(du, u, p, t)
 
@@ -336,7 +337,7 @@ function drift!(::Val{:Parks}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, 
             return
         end
 
-        peinf = IMAS.interp1d(cp1d.grid.rho_tor_norm, pe_rho).(rho_cloud)
+        peinf = pe_rho(rho_cloud)
         peinf = min(e * n0 * T0, max(pe, peinf))
 
         Pfact = e * n0 * T0 / peinf
@@ -386,9 +387,11 @@ function dr_dt!(pelt::Pellet, k::Int)
     ilayer = get_ilayer(pelt, k)
     layer = pelt.properties.layer[ilayer]
 
-    Te_func = IMAS.interp1d(pelt.time, pelt.Te)
-    ne_func = IMAS.interp1d(pelt.time, pelt.ne)
-    Bt_function = IMAS.interp1d(pelt.time, pelt.Bt)
+    # plasma along this time step
+    step = k-1:k
+    Te_func = IMAS.interp1d(pelt.time[step], pelt.Te[step])
+    ne_func = IMAS.interp1d(pelt.time[step], pelt.ne[step])
+    Bt_function = IMAS.interp1d(pelt.time[step], pelt.Bt[step])
 
     A = Float64[]
     Z = Float64[]
@@ -586,6 +589,10 @@ function pellet_density(pelt::Pellet, surface::IMAS.FluxSurface, k::Int)
     avg = 0.0
     for i in 1:length(surface.r)-1
         dl = surface.ll[i+1] - surface.ll[i]
+        # skip segments more than 6 sigma from the cloud (< 2e-8 of the peak)
+        normal = (surface.r[i] - Rc) * eR + (surface.z[i] - Zc) * eZ
+        tangent = (surface.z[i] - Zc) * eR - (surface.r[i] - Rc) * eZ
+        (abs(normal) > 6 * rcloud_n + dl || abs(tangent) > 6 * rcloud_t + dl) && continue
         n = max(1, ceil(Int, 4 * dl / rcloud_t))
         for j in 1:n
             t = (j - 0.5) / n
@@ -606,7 +613,6 @@ function ablate!(eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__pr
 
     volume = eqt.profiles_1d.volume
     dV_edge = (volume[end] - volume[end-1]) / 2
-    _, _, RHO_interpolant = IMAS.ρ_interpolant(eqt)
 
     for k in 2:length(pelt.time)
         dt = pelt.time[k] - pelt.time[k-1]
@@ -624,7 +630,7 @@ function ablate!(eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__pr
 
             # normalize except when an outward drift loses material past the LCFS
             total = IMAS.trapz(volume, @view pellet_source[k, :])
-            outward = RHO_interpolant(pelt.r[k] + pelt.R_drift[k], pelt.z[k] + pelt.Z_drift[k]) > pelt.ρ[k]
+            outward = pelt.ρ_interpolant(pelt.r[k] + pelt.R_drift[k], pelt.z[k] + pelt.Z_drift[k]) > pelt.ρ[k]
             if total > 0 && (!outward || pellet_source[k, end] * dV_edge < 1e-6 * total)
                 pellet_source[k, :] .*= pelt.ablation_rate[k] * dt / total
             end
