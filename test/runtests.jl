@@ -79,6 +79,44 @@ end
     end
 end
 
+@testset "deposition conserves the ablated electrons" begin
+    dd = IMAS.hdf2imas(joinpath(@__DIR__, "..", "examples", "template_D3D_1layer_2species.h5"))
+    dd.pellets.time_slice[].pellet[1].velocity_initial = 200.0
+    pellet = PAM.run_PAM(dd; t_start=0.0, t_finish=0.0045, time_step=0.0001, drift_model=:none, Bt_dependance=true, update_plasma=false)
+    volume = dd.equilibrium.time_slice[].profiles_1d.volume
+    dV = [(volume[min(i + 1, end)] - volume[max(i - 1, 1)]) / 2 for i in eachindex(volume)]
+    deposited = sum(pellet.density_source * dV)
+    ablated = sum(pellet.ablation_rate[2:end] .* diff(pellet.time))
+    @test isapprox(deposited, ablated; rtol=1e-8)
+    # the surface quadrature itself, before the renormalisation, integrates the cloud to its ablation rate
+    surfaces = IMAS.trace_surfaces(dd.equilibrium.time_slice[], IMAS.first_wall(dd.wall)...)
+    for k in findall(i -> 0.3 < pellet.ρ[i] < 0.9 && pellet.ablation_rate[i] > 0, eachindex(pellet.time))
+        @test isapprox(sum(PAM.pellet_density(pellet, s, k) * w for (s, w) in zip(surfaces, dV)), pellet.ablation_rate[k]; rtol=0.01)
+    end
+end
+
+@testset "burnout: the ablated electrons are the pellet's" begin
+    dd_D3D = IMAS.hdf2imas(joinpath(@__DIR__, "..", "examples", "template_D3D_1layer_2species.h5"))
+    dd_D3D.pellets.time_slice[].pellet[1].velocity_initial = 200.0
+    for layers in ([[("D", 0.5), ("T", 0.5)]], [[("D", 0.9), ("Ne20", 0.1)]], [[("D", 0.5), ("T", 0.5)], [("D", 0.6), ("T", 0.4)]])
+        dd = deepcopy(dd_D3D)
+        pelt = dd.pellets.time_slice[].pellet[1]
+        resize!(pelt.layer, length(layers))
+        for (layer, species) in zip(pelt.layer, layers)
+            layer.thickness = pelt.shape.size[1] / length(layers)
+            resize!(layer.species, length(species))
+            for (s, (label, fraction)) in zip(layer.species, species)
+                s.label = label
+                s.fraction = fraction
+            end
+        end
+        pellet = PAM.run_PAM(dd; t_start=0.0, t_finish=0.0045, time_step=0.0001, drift_model=:none, Bt_dependance=true, update_plasma=false)
+        @test pellet.radius[end] == 0.0
+        @test all(isfinite, pellet.ablation_rate)
+        @test isapprox(sum(pellet.ablation_rate[2:end] .* diff(pellet.time)), PAM.ablated_electrons(pellet, 0.0, pellet.radius[1]); rtol=1e-10)
+    end
+end
+
 @testset "Comparison with OMFIT PAM" begin
     dd_D3D = IMAS.hdf2imas(joinpath(@__DIR__, "..", "examples", "template_D3D_1layer_2species.h5"))
     dd_D3D.pellets.time_slice[].pellet[1].velocity_initial = 200.0;
@@ -100,19 +138,21 @@ end
     omfit_ablation_D = [0.0, 0.0, 1.15829553e+23, 1.62737315e+23, 2.03252305e+23, 2.43448343e+23, 2.64645468e+23, 2.35555840e+23,
         9.11641845e+22, 0.0, 0.0]
 
+    # step-mean rate vs the mean of OMFIT's end-of-step rates (inside the plasma, before the burnout step)
+    G_omfit = 2 * omfit_ablation_D
+    @test isapprox(pellet_PAM.ablation_rate[4:8], (G_omfit[3:7] .+ G_omfit[4:8]) ./ 2, rtol=2e-2)
     @test isapprox(pellet_PAM.radius, omfit_radius, rtol=5e-3)
     @test isapprox(pellet_PAM.r, omfit_R, rtol=5e-3)
-    @test isapprox(pellet_PAM.ablation_rate, 2 * omfit_ablation_D, rtol=5e-3)
 
     # Regression test (with previous PAM version)
-    @test isapprox(maximum(pellet_PAM.density_source), 3.798661953749317e19)
-    @test isapprox(sum(pellet_PAM.density_source), 3.016181706280545e21)
+    @test isapprox(maximum(pellet_PAM.density_source), 8.642729265796036e18)
+    @test isapprox(sum(pellet_PAM.density_source), 9.507193341985827e20)
 
-    @test isapprox(pellet_PAM.ablation_rate[4], 3.2596193988579004e23)
-    @test isapprox(pellet_PAM.ablation_rate[9], 1.7870515483957858e23)
+    @test isapprox(pellet_PAM.ablation_rate[4], 2.789531663120474e23)
+    @test isapprox(pellet_PAM.ablation_rate[9], 3.538776956281035e23)
     @test isapprox(pellet_PAM.ne[4], 3.437934198621271e19)
     @test isapprox(pellet_PAM.Te[4],  517.7166642235971)
-    @test isapprox(pellet_PAM.temp_drop[4],  0.9997997936125083)
+    @test isapprox(pellet_PAM.temp_drop[4],  0.9999082573162803)
     @test isapprox(pellet_PAM.radius[4],  0.0009515680832308055)
     @test isapprox(pellet_PAM.x[4], 2.2399999999999998)
 end

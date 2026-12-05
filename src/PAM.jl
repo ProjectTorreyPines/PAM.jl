@@ -156,6 +156,42 @@ function get_ilayer(pelt::Pellet, k::Int)
     return findfirst(r_outer -> radius <= r_outer, outer_radii)
 end
 
+# electrons in the shell r_new < r < r_old, summed over the layers it crosses
+function ablated_electrons(pelt::Pellet, r_new, r_old)
+    N = 0.0
+    r_in = 0.0
+    for layer in pelt.properties.layer
+        r_out = r_in + layer.thickness
+        if r_old <= r_in || r_new >= r_out  # layer not reached
+            r_in = r_out
+            continue
+        end
+        volume_cm3 = 4π / 3 * (clamp(r_old, r_in, r_out)^3 - clamp(r_new, r_in, r_out)^3) * 1e6
+        f = [species.fraction for species in layer.species]
+        ions = [IMAS.ion_properties(Symbol(species.label)) for species in layer.species]
+        A = [ion.a for ion in ions]
+        Z = [ion.z_n for ion in ions]
+        ρ_layer = sum(f .* A) / sum(f .* A ./ solid_density.(A, Z))  # mixture density [g cm^-3]
+        N += volume_cm3 * ρ_layer * 6.022e23 * sum(f .* Z) / sum(f .* A)
+        r_in = r_out
+    end
+    return N
+end
+
+# solid density [g cm^-3] of a pellet species, by element as in dr_dt!
+function solid_density(a, z)
+    if z == 1 && round(a) == 2
+        return pellet_mass_density("D")
+    elseif z == 1 && round(a) == 3
+        return pellet_mass_density("T")
+    elseif z == 10
+        return pellet_mass_density("Ne")
+    elseif z == 6
+        return pellet_mass_density("C")
+    end
+    error("No solid density for pellet species Z = $z, A = $a")
+end
+
 # the number of g/m^-3 # the data of mass density and atomic weight is sourced from PAM model within OMFIT
 function pellet_mass_density(species::String)
     material_density = Dict("DT" => 0.257, "D" => 0.2, "T" => 0.318, "C" => 3.3, "Ne" => 1.44)
@@ -369,8 +405,8 @@ function dr_dt!(pelt::Pellet, k::Int)
 
         function dr_dt_DT(du, u, p, t)
             c0 = 8.358 * Wratio^0.6667 * (abs(Bt_function(t)) / 2.0)^Bt_exp
-            if u[1] < 0
-                u[1] = 0
+            if u[1] <= 0
+                du[1] = 0.0
             else
                 du[1] = (-c0 / ρ_zero * (Te_func(t) * 1e-3)^(1.6667) * (ne_func(t) * 1e-20)^(0.3333) / (u[1] * 1e2)^0.6667) * 1e-2
             end
@@ -385,16 +421,6 @@ function dr_dt!(pelt::Pellet, k::Int)
         sol = DifferentialEquations.solve(prob, DifferentialEquations.Tsit5(); verbose=false)
 
         pelt.radius[k] = sol[1, end]
-
-        #------- ablation rate calculations ---------------------------------
-        c0 = 8.358 * Wratio^0.6667 * (abs(pelt.Bt[k]) / 2.0)^Bt_exp
-        drdt = -c0 / ρ_zero * (pelt.Te[k] * 1e-3)^(1.6667) * (pelt.ne[k] * 1e-20)^(0.3333) / (pelt.radius[k] * 1e2)^0.6667
-        G = -drdt * (4 * π * ρ_zero * (pelt.radius[k] * 1e2)^2)
-
-        GD = G * 6.022e23 * FD / A_mean * ZD
-        GT = G * 6.022e23 * FT / A_mean * ZT
-
-        pelt.ablation_rate[k] = GT + GD
 
     elseif elements(iNe, iD)
         ANe = A[iNe]
@@ -412,8 +438,8 @@ function dr_dt!(pelt::Pellet, k::Int)
         AoX = 27.0 + tan(1.48 * X)
 
         function dr_dt_DNe(du, u, p, t)
-            if u[1] < 0
-                u[1] = 0
+            if u[1] <= 0
+                du[1] = 0.0
             else
                 c0 = AoX / (4 * π) * (abs(Bt_function(t)) / 2.0)^Bt_exp
 
@@ -430,16 +456,6 @@ function dr_dt!(pelt::Pellet, k::Int)
         sol = DifferentialEquations.solve(prob, DifferentialEquations.Tsit5(); verbose=false)
 
         pelt.radius[k] = sol[1, end]
-
-        #---- ablation rate calculation ----------------------------------------------
-
-        dr_dt = -c0 / ρ_zero * (pelt.Te[k] * 1e-3)^(1.6667) * (pelt.ne[k] * 1e-20)^(0.3333) / (pelt.radius[k] * 1e2)^0.6667
-        G = -dr_dt * (4 * π * ρ_zero * (pelt.radius[k-1] * 1e2)^2)
-
-        GD = G * 6.022e23 * FD / A_mean * ZD
-        GNe = G * 6.022e23 * FNe / A_mean * ZNe
-
-        pelt.ablation_rate[k] = GD + GNe
 
     elseif elements(iC)
 
@@ -462,8 +478,8 @@ function dr_dt!(pelt::Pellet, k::Int)
         lamdad = -0.8534855445478313
 
         function dr_dt_C(du, u, p, t)
-            if u[1] < 0
-                u[1] = 0
+            if u[1] <= 0
+                du[1] = 0.0
             else
                 if Te_func(t) > 30
                     Ttmp = Te_func(t)
@@ -504,72 +520,53 @@ function dr_dt!(pelt::Pellet, k::Int)
 
         pelt.radius[k] = sol[1, end]
 
-        #---ablation calculations --------------------------
-        if pelt.Te[k] > 30
-            Ttmp = pelt.Te[k]
-        else
-            Ttmp = 30
-        end
-
-        loglamCSlow = log(2.0 * Ttmp / IstC * sqrt(2.718 * 2.0))
-
-        BLamdaq = 1 / (ZC * loglamCSlow) * (4 / (2.5 + 2.2 * sqrt(ZstarPlus1C)))
-
-        av = 10.420403555938629 * (Ttmp / 2000.0)^lamdaa
-        bv = 0.6879779829877795 * (Ttmp / 2000.0)^lamdab
-        cv = 1.5870910225610804 * (Ttmp / 2000.0)^lamdac
-        dv = 2.9695640286641840 * (Ttmp / 2000.0)^lamdad
-        fugCG = 0.777686
-
-        Gpr =
-            C0 * AC^(2.0 / 3.0) * (gamma - 1)^(1.0 / 3.0) * (fL * pelt.ne[k] * 1e-6)^(1.0 / 3.0) * (pelt.radius[k] * 1e2)^(4.0 / 3.0) * (pelt.Te[k])^(11.0 / 6.0) *
-            BLamdaq^(2.0 / 3.0)
-
-        CG =
-            fugCG * av * log(1 + bv * (pelt.ne[k] * 1e-20)^(2.0 / 3.0) * (pelt.radius[k] * 1e2)^(2.0 / 3.0)) /
-            log(cv + dv * (pelt.ne[k] * 1e-20)^(2.0 / 3.0) * (pelt.radius[k] * 1e2)^(2.0 / 3.0))
-
-        G = xiexp * CG * Gpr * (abs(pelt.Bt[k]) / 2.0)^Bt_exp
-
-        pelt.ablation_rate[k] = G * 6.022e23 / AC * ZC
-
     else
         error("No ablation model is implemented for the species $species_list: supported are D-T, D-Ne and C")
     end
+
+    pelt.radius[k] = clamp(pelt.radius[k], 0.0, pelt.radius[k-1])
+    # electrons lost during the step
+    pelt.ablation_rate[k] = ablated_electrons(pelt, pelt.radius[k], pelt.radius[k-1]) / (pelt.time[k] - pelt.time[k-1])
 
     return
 end
 
 function pellet_density(pelt::Pellet, surface::IMAS.FluxSurface, k::Int)
-    # Get buffer view from pool
-    len = length(surface.r)
-    nsource = @view pelt.pool.nsource_buffer[1:len]
+    # cloud width set by the initial radius, as in OMFIT, not current radius
+    cloudFactor = 8 # similar result for 5 (sharper peak) vs. 8
 
-    # Cloud size calculations
-    cloudFactor = 5
-
-    cloudFactorR = cloudFactor
-    cloudFactorZ = cloudFactor
-
-    rcloudR = pelt.radius[k] * cloudFactorR
-    rcloudZ = pelt.radius[k] * cloudFactorZ
-
-    # # Compute 2D Gaussian density source (in-place)
-    @. nsource = exp(-0.5 * (
-        (pelt.r[k] - surface.r + 0.5 * pelt.R_drift[k])^2 / (rcloudR + 0.25 * pelt.R_drift[k])^2 +
-        (pelt.z[k] - surface.z)^2 / rcloudZ^2
-    ))
+    rcloudR = pelt.radius[1] * cloudFactor + 0.25 * abs(pelt.R_drift[k])  # the drift spreads the cloud whichever way it points
+    rcloudZ = pelt.radius[1] * cloudFactor
+    Rc = pelt.r[k] + 0.5 * pelt.R_drift[k]
+    Zc = pelt.z[k]
+    gauss(R, Z) = exp(-0.5 * ((R - Rc)^2 / rcloudR^2 + (Z - Zc)^2 / rcloudZ^2))
 
     # need to normilize on the surface area under the gaussian shape
-    nsource ./= (2π)^2 * (rcloudR + 0.25 * pelt.R_drift[k]) * (pelt.r[k] + 0.5 * pelt.R_drift[k]) * rcloudZ
+    norm = (2π)^2 * rcloudR * Rc * rcloudZ
 
-    nsource .*= pelt.ablation_rate[k]
+    # flux-surface average, segments sampled at <= sigma/4 soall particles are captured
+    avg = 0.0
+    for i in 1:length(surface.r)-1
+        dl = surface.ll[i+1] - surface.ll[i]
+        n = max(1, ceil(Int, 4 * dl / min(rcloudR, rcloudZ)))
+        for j in 1:n
+            t = (j - 0.5) / n
+            R = surface.r[i] + t * (surface.r[i+1] - surface.r[i])
+            Z = surface.z[i] + t * (surface.z[i+1] - surface.z[i])
+            w = (1 - t) * surface.fluxexpansion[i] + t * surface.fluxexpansion[i+1]
+            avg += dl / n * w * gauss(R, Z)
+        end
+    end
 
-    return IMAS.flux_surface_avg(nsource, surface)
+    return pelt.ablation_rate[k] * avg / (norm * surface.int_fluxexpansion_dl)
 end
 
 function ablate!(eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__profiles_1d, pelt::Pellet, surfaces::Vector{IMAS.FluxSurface})
     pellet_source = zeros(length(pelt.time), length(surfaces))
+
+    volume = eqt.profiles_1d.volume
+    dV_edge = (volume[end] - volume[end-1]) / 2
+    _, _, RHO_interpolant = IMAS.ρ_interpolant(eqt)
 
     for k in 2:length(pelt.time)
         dt = pelt.time[k] - pelt.time[k-1]
@@ -578,19 +575,18 @@ function ablate!(eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__pr
             pelt.radius[k] = pelt.radius[k-1]
         else
             dr_dt!(pelt, k)
-            if isnan(pelt.ablation_rate[k])
-                pelt.ablation_rate[k] = 0.0
-            end
-
-            if pelt.radius[k] <= 0.0
-                @info "Pellet fully ablated at t = $(pelt.time[k]) s"
-                return 
-            end
 
             drift!(Val(pelt.drift_model), pelt, eqt, cp1d, k)
 
             for (ks, surface) in enumerate(surfaces)
                 pellet_source[k, ks] += pellet_density(pelt, surface, k) * dt
+            end
+
+            # normalize except when an outward drift loses material past the LCFS
+            total = IMAS.trapz(volume, @view pellet_source[k, :])
+            outward = RHO_interpolant(pelt.r[k] + pelt.R_drift[k], pelt.z[k]) > pelt.ρ[k]
+            if total > 0 && (!outward || pellet_source[k, end] * dV_edge < 1e-6 * total)
+                pellet_source[k, :] .*= pelt.ablation_rate[k] * dt / total
             end
 
             #------calculate energy sink and update plasma -----------
@@ -609,9 +605,13 @@ function ablate!(eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__pr
                 end
             end
 
+            if pelt.radius[k] <= 0.0
+                @info "Pellet fully ablated at t = $(pelt.time[k]) s"
+                break
+            end
         end
-        pelt.density_source = pellet_source
     end
+    pelt.density_source = pellet_source
 
     return
 end
