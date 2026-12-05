@@ -53,6 +53,7 @@ end
     @test isapprox(ablation_rate([("C", 1.0)]), ablation_rate([("C12", 1.0)]); rtol=1e-3)
 
     @test_throws ErrorException ablation_rate([("C12", 0.5), ("D", 0.5)])
+end
 
 @testset "get_ilayer" begin
     dd = IMAS.hdf2imas(joinpath(@__DIR__, "..", "examples", "template_D3D_1layer_2species.h5"))
@@ -68,7 +69,7 @@ end
     pelt.layer[2].thickness = 0.3e-3
     pelt.shape.size = [1.0e-3]
     surfaces = IMAS.trace_surfaces(eqt, IMAS.first_wall(dd.wall)...)
-    pellet = PAM.Pellet(pelt, eqt, cp1d, collect(range(0.0, 0.001; step=0.0001)), surfaces, :none, false, false)
+    pellet = GC.@preserve dd PAM.Pellet(pelt, eqt, cp1d, collect(range(0.0, 0.001; step=0.0001)), surfaces, :none, false, false)
 
     # the layer that ablates during step 2 is the one holding the surface at the start of the step
     for (radius, layer) in ((1.0e-3, 2), (0.8e-3, 2), (0.7e-3, 1), (0.2e-3, 1))
@@ -104,14 +105,14 @@ end
     @test isapprox(pellet_PAM.ablation_rate, 2 * omfit_ablation_D, rtol=5e-3)
 
     # Regression test (with previous PAM version)
-    @test isapprox(maximum(pellet_PAM.density_source), 8.79030213181948e19)
-    @test isapprox(sum(pellet_PAM.density_source), 3.9712279520318335e21)
+    @test isapprox(maximum(pellet_PAM.density_source), 3.798661953749317e19)
+    @test isapprox(sum(pellet_PAM.density_source), 3.016181706280545e21)
 
     @test isapprox(pellet_PAM.ablation_rate[4], 3.2596193988579004e23)
     @test isapprox(pellet_PAM.ablation_rate[9], 1.7870515483957858e23)
     @test isapprox(pellet_PAM.ne[4], 3.437934198621271e19)
     @test isapprox(pellet_PAM.Te[4],  517.7166642235971)
-    @test isapprox(pellet_PAM.temp_drop[4],  0.9994708595114168)
+    @test isapprox(pellet_PAM.temp_drop[4],  0.9997997936125083)
     @test isapprox(pellet_PAM.radius[4],  0.0009515680832308055)
     @test isapprox(pellet_PAM.x[4], 2.2399999999999998)
 end

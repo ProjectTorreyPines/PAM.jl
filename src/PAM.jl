@@ -197,7 +197,7 @@ function drift!(::Val{:HPI2}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, c
     alpha = atan(pelt.z[1] - Zaxis, pelt.r[1] - Raxis)
     lam = minimum(pelt.ρ)
     
-    dr_drift = real(c1 * (vp / 100)^c2 * rp^c3  * ne0^c4 * te0^c5 * (abs(abs(alpha) - c6) + c8)^c7  * (1 - lam)^c9 * a0^c10 * R0^c11 * Complex(B0)^c12 * kappa^c13)
+    dr_drift = c1 * (vp / 100)^c2 * rp^c3  * ne0^c4 * te0^c5 * (abs(abs(alpha) - c6) + c8)^c7  * (1 - lam)^c9 * a0^c10 * R0^c11 * abs(B0)^c12 * kappa^c13
     pelt.R_drift[k] = dr_drift
 
     return
@@ -267,6 +267,7 @@ function drift!(::Val{:Parks}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, 
         if rho_cloud > 2.0
             du[1] = 0.0
             du[2] = 0.0
+            return
         end
 
         peinf = IMAS.interp1d(cp1d.grid.rho_tor_norm, pe_rho).(rho_cloud)
@@ -487,7 +488,7 @@ function dr_dt!(pelt::Pellet, k::Int)
                     fugCG * av * log(1 + bv * (ne_func(t) * 1e-20)^(2.0 / 3.0) * (u[1] * 1e2)^(2.0 / 3.0)) /
                     log(cv + dv * (ne_func(t) * 1e-20)^(2.0 / 3.0) * (u[1] * 1e2)^(2.0 / 3.0))
 
-                G = xiexp * CG * Gpr * (2.0 / Bt_function(t))^Bt_exp
+                G = xiexp * CG * Gpr * (abs(Bt_function(t)) / 2.0)^Bt_exp
 
                 du[1] = (-G / (4.0 * π * pellet_mass_density("C") * (u[1] * 1e2)^2)) * 1e-2
             end
@@ -528,7 +529,7 @@ function dr_dt!(pelt::Pellet, k::Int)
             fugCG * av * log(1 + bv * (pelt.ne[k] * 1e-20)^(2.0 / 3.0) * (pelt.radius[k] * 1e2)^(2.0 / 3.0)) /
             log(cv + dv * (pelt.ne[k] * 1e-20)^(2.0 / 3.0) * (pelt.radius[k] * 1e2)^(2.0 / 3.0))
 
-        G = xiexp * CG * Gpr * (2.0 / pelt.Bt[k])^Bt_exp
+        G = xiexp * CG * Gpr * (abs(pelt.Bt[k]) / 2.0)^Bt_exp
 
         pelt.ablation_rate[k] = G * 6.022e23 / AC * ZC
 
