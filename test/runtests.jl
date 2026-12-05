@@ -145,14 +145,14 @@ end
     @test isapprox(pellet_PAM.r, omfit_R, rtol=5e-3)
 
     # Regression test (with previous PAM version)
-    @test isapprox(maximum(pellet_PAM.density_source), 8.642729265796036e18)
-    @test isapprox(sum(pellet_PAM.density_source), 9.507193341985827e20)
+    @test isapprox(maximum(pellet_PAM.density_source), 4.786623714557132e18)
+    @test isapprox(sum(pellet_PAM.density_source), 5.8470273240850576e20)
 
     @test isapprox(pellet_PAM.ablation_rate[4], 2.789531663120474e23)
     @test isapprox(pellet_PAM.ablation_rate[9], 3.538776956281035e23)
     @test isapprox(pellet_PAM.ne[4], 3.437934198621271e19)
     @test isapprox(pellet_PAM.Te[4],  517.7166642235971)
-    @test isapprox(pellet_PAM.temp_drop[4],  0.9999082573162803)
+    @test isapprox(pellet_PAM.temp_drop[4],  0.999955269268973)
     @test isapprox(pellet_PAM.radius[4],  0.0009515680832308055)
     @test isapprox(pellet_PAM.x[4], 2.2399999999999998)
 end

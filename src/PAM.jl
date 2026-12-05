@@ -40,6 +40,7 @@ mutable struct Pellet{A,T,N,S,B,X,P}
     velocity_vector::X
     r::A
     R_drift::A
+    Z_drift::A
     z::A
     x::A
     y::A
@@ -113,6 +114,7 @@ function Pellet(
     ablation_rate = fill(0.0, size(time))
     temp_drop = fill(0.0, size(time))
     R_drift = fill(0.0, size(time))
+    Z_drift = fill(0.0, size(time))
     density_source = fill(0.0, (length(time), length(surfaces)))
 
     # Initialize allocation pool
@@ -129,6 +131,7 @@ function Pellet(
         velocity_vector,
         r,
         R_drift,
+        Z_drift,
         z,
         x,
         y,
@@ -204,9 +207,6 @@ function drift!(::Val{:none}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, c
 end
 
 function drift!(::Val{:HPI2}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__profiles_1d, k::Int)
-    Raxis = eqt.global_quantities.magnetic_axis.r
-    Zaxis = eqt.global_quantities.magnetic_axis.z
-
     c1 = 0.116
     c2 = 0.120
     c3 = 0.368
@@ -230,13 +230,43 @@ function drift!(::Val{:HPI2}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, c
     B0 = eqt.global_quantities.vacuum_toroidal_field.b0
     a0 = eqt.boundary.minor_radius
     kappa = eqt.boundary.elongation
-    alpha = atan(pelt.z[1] - Zaxis, pelt.r[1] - Raxis)
+    # injection angle from the horizontal outward direction
+    vR = (pelt.velocity_vector[1] * pelt.x[1] + pelt.velocity_vector[2] * pelt.y[1]) / pelt.r[1]
+    alpha = atan(pelt.velocity_vector[3], vR)
     lam = minimum(pelt.ρ)
     
     dr_drift = c1 * (vp / 100)^c2 * rp^c3  * ne0^c4 * te0^c5 * (abs(abs(alpha) - c6) + c8)^c7  * (1 - lam)^c9 * a0^c10 * R0^c11 * abs(B0)^c12 * kappa^c13
-    pelt.R_drift[k] = dr_drift
+    # HPI2 is a minor-radius shift: displace the cloud along the flux-surface normal
+    pelt.R_drift[k], pelt.Z_drift[k] = flux_normal_shift(eqt, pelt.r[k], pelt.z[k], dr_drift)
 
     return
+end
+
+# displacement along the flux-surface normal over which the minor radius changes by shift (as OMFIT get_flux_shift)
+function flux_normal_shift(eqt::IMAS.equilibrium__time_slice, R, Z, shift)
+    _, _, rho = IMAS.ρ_interpolant(eqt)
+    p1 = eqt.profiles_1d
+    r_of_rho = IMAS.interp1d(p1.rho_tor_norm, (p1.r_outboard .- p1.r_inboard) ./ 2)
+
+    # unit normal, pointing the way a +R drift moves material: outward on the LFS, inward on the HFS
+    h = 1e-4
+    dR = (rho(R + h, Z) - rho(R - h, Z)) / 2h
+    dZ = (rho(R, Z + h) - rho(R, Z - h)) / 2h
+    sgn = dR < 0 ? -1.0 : 1.0
+    eR, eZ = sgn .* (dR, dZ) ./ hypot(dR, dZ)
+
+    # path length s at which the minor radius has changed by shift
+    r0 = r_of_rho(rho(R, Z))
+    s = range(0.0, 4 * shift; length=401)
+    dr = [sgn * (r_of_rho(rho(R + si * eR, Z + si * eZ)) - r0) for si in s]
+    i = findfirst(>=(shift), dr)
+    if isnothing(i)  # not reached: go as far as the minor radius grows
+        si = s[argmax(dr)]
+    else
+        frac = (shift - dr[i-1]) / (dr[i] - dr[i-1])
+        si = s[i-1] + frac * (s[i] - s[i-1])
+    end
+    return si * eR, si * eZ
 end
 
 function drift!(::Val{:Parks}, pelt::Pellet, eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__profiles_1d, k::Int)
@@ -535,26 +565,36 @@ function pellet_density(pelt::Pellet, surface::IMAS.FluxSurface, k::Int)
     # cloud width set by the initial radius, as in OMFIT, not current radius
     cloudFactor = 8 # similar result for 5 (sharper peak) vs. 8
 
-    rcloudR = pelt.radius[1] * cloudFactor + 0.25 * abs(pelt.R_drift[k])  # the drift spreads the cloud whichever way it points
-    rcloudZ = pelt.radius[1] * cloudFactor
-    Rc = pelt.r[k] + 0.5 * pelt.R_drift[k]
-    Zc = pelt.z[k]
-    gauss(R, Z) = exp(-0.5 * ((R - Rc)^2 / rcloudR^2 + (Z - Zc)^2 / rcloudZ^2))
+    # cloud widths along (rcloud_n) and across (rcloud_t) the drift
+    rcloud_t = pelt.radius[1] * cloudFactor
+    dR, dZ = pelt.R_drift[k], pelt.Z_drift[k]
+    if pelt.drift_model == :HPI2  # full shift along the flux-surface normal
+        shift = hypot(dR, dZ)
+        eR, eZ = dR / shift, dZ / shift
+        rcloud_n = rcloud_t + 0.5 * shift
+        Rc, Zc = pelt.r[k] + dR, pelt.z[k] + dZ
+    else  # half the major-radius shift
+        eR, eZ = 1.0, 0.0
+        rcloud_n = rcloud_t + 0.25 * abs(dR)
+        Rc, Zc = pelt.r[k] + 0.5 * dR, pelt.z[k]
+    end
 
     # need to normilize on the surface area under the gaussian shape
-    norm = (2π)^2 * rcloudR * Rc * rcloudZ
+    norm = (2π)^2 * rcloud_n * Rc * rcloud_t
 
     # flux-surface average, segments sampled at <= sigma/4 soall particles are captured
     avg = 0.0
     for i in 1:length(surface.r)-1
         dl = surface.ll[i+1] - surface.ll[i]
-        n = max(1, ceil(Int, 4 * dl / min(rcloudR, rcloudZ)))
+        n = max(1, ceil(Int, 4 * dl / rcloud_t))
         for j in 1:n
             t = (j - 0.5) / n
             R = surface.r[i] + t * (surface.r[i+1] - surface.r[i])
             Z = surface.z[i] + t * (surface.z[i+1] - surface.z[i])
             w = (1 - t) * surface.fluxexpansion[i] + t * surface.fluxexpansion[i+1]
-            avg += dl / n * w * gauss(R, Z)
+            normal = (R - Rc) * eR + (Z - Zc) * eZ
+            tangent = (Z - Zc) * eR - (R - Rc) * eZ
+            avg += dl / n * w * exp(-0.5 * (normal^2 / rcloud_n^2 + tangent^2 / rcloud_t^2))
         end
     end
 
@@ -584,7 +624,7 @@ function ablate!(eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles__pr
 
             # normalize except when an outward drift loses material past the LCFS
             total = IMAS.trapz(volume, @view pellet_source[k, :])
-            outward = RHO_interpolant(pelt.r[k] + pelt.R_drift[k], pelt.z[k]) > pelt.ρ[k]
+            outward = RHO_interpolant(pelt.r[k] + pelt.R_drift[k], pelt.z[k] + pelt.Z_drift[k]) > pelt.ρ[k]
             if total > 0 && (!outward || pellet_source[k, end] * dV_edge < 1e-6 * total)
                 pellet_source[k, :] .*= pelt.ablation_rate[k] * dt / total
             end
@@ -632,7 +672,7 @@ end
             label := "pellet cloud trajectory Pellet $(IMAS.index(pelt.properties))"
             linewidth := 2
             arrow := true
-            pelt.r + pelt.R_drift, pelt.z
+            pelt.r + pelt.R_drift, pelt.z + pelt.Z_drift
         end
     end
 
